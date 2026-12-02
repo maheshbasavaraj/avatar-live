@@ -1,0 +1,7 @@
+.venv/
+out/
+src-talkinghead/
+models/*.onnx
+models/*.bin
+__pycache__/
+*.pyc
