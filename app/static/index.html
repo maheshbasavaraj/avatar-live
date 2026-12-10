@@ -72,6 +72,22 @@ const caption = document.getElementById('caption');
 
 const queue = [];
 let playing = false;
+let activeAbort = null;
+
+function interrupt() {
+  queue.length = 0;
+  playing = false;
+  stage.pause();
+  stage.removeAttribute('src');
+  stage.load();
+  poster.style.opacity = 1;
+  showCaption('', '');
+  if (activeAbort) {
+    activeAbort.abort();
+    activeAbort = null;
+  }
+  fetch('/interrupt', { method: 'POST' }).catch(() => {});
+}
 
 const setStatus = (s) => { statusEl.innerHTML = s; };
 
@@ -101,22 +117,36 @@ stage.addEventListener('error', () => { if (playing) playNext(); });
 
 async function stream(url, init) {
   setStatus('thinking…');
-  const res = await fetch(url, init);
+  activeAbort = new AbortController();
+  let res;
+  try {
+    res = await fetch(url, { ...init, signal: activeAbort.signal });
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    setStatus('error');
+    return;
+  }
   if (!res.ok) { setStatus('error ' + res.status); return; }
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = '';
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    const parts = buf.split('\n\n');
-    buf = parts.pop();
-    for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith('data:')) continue;
-      handle(JSON.parse(line.slice(5).trim()));
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n\n');
+      buf = parts.pop();
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line.startsWith('data:')) continue;
+        handle(JSON.parse(line.slice(5).trim()));
+      }
     }
+  } catch (e) {
+    if (e.name !== 'AbortError') throw e;
+  } finally {
+    activeAbort = null;
   }
 }
 
@@ -137,6 +167,7 @@ let recorder = null, chunks = [], startedAt = 0, wantStop = false;
 
 async function startRec() {
   if (recorder) return;
+  if (playing || queue.length || activeAbort) interrupt();
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   chunks = [];
   const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '';
@@ -176,6 +207,7 @@ sendBtn.addEventListener('click', sendText);
 function sendText() {
   const t = textEl.value.trim();
   if (!t) return;
+  if (playing || queue.length || activeAbort) interrupt();
   textEl.value = '';
   showCaption('you', t);
   stream('/text', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: t }) });

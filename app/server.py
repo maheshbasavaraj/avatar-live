@@ -165,6 +165,17 @@ ears: Ears | None = None
 mouth: Mouth | None = None
 face: Face | None = None
 HISTORY: list[dict] = []
+turn_lock = threading.Lock()
+ACTIVE_CANCEL: threading.Event | None = None
+
+
+def cancel_active_turn() -> bool:
+    """Signal any in-flight turn to stop streaming/rendering (barge-in)."""
+    with turn_lock:
+        if ACTIVE_CANCEL is not None and not ACTIVE_CANCEL.is_set():
+            ACTIVE_CANCEL.set()
+            return True
+    return False
 
 
 def boot():
@@ -229,14 +240,18 @@ class SentenceBuffer:
 # ---------------------------------------------------------------- turn
 
 
-def turn_events(user_text: str | None, audio: Path | None, emit):
+def turn_events(user_text: str | None, audio: Path | None, emit, cancel: threading.Event | None = None):
     """Drive one turn. `emit(ev)` is safe to call from worker threads; order follows render completion."""
     global HISTORY
+    cancel = cancel or threading.Event()
     t_start = time.time()
     if audio is not None:
         wav = audio.with_suffix(".16k.wav")
         t0 = time.time()
         Ears.to_wav(audio, wav)
+        if cancel.is_set():
+            emit({"event": "interrupted"})
+            return
         user_text = ears.transcribe(wav)
         log(f"asr {time.time()-t0:.2f}s -> {user_text!r}")
         emit({"event": "heard", "text": user_text})
@@ -256,7 +271,7 @@ def turn_events(user_text: str | None, audio: Path | None, emit):
     def worker():
         while True:
             sentence = jobs.get()
-            if sentence is None:
+            if sentence is None or cancel.is_set():
                 return
             jid = uuid.uuid4().hex[:10]
             wav = OUT / f"{jid}.wav"
@@ -264,8 +279,12 @@ def turn_events(user_text: str | None, audio: Path | None, emit):
             t0 = time.time()
             try:
                 mouth.say(sentence, wav)
+                if cancel.is_set():
+                    return
                 t_tts = time.time() - t0
                 stats = face.render(wav, mp4)
+                if cancel.is_set():
+                    return
             except Exception as e:  # noqa: BLE001
                 failure.append(f"{type(e).__name__}: {e}")
                 log("say failed:", repr(e))
@@ -290,18 +309,28 @@ def turn_events(user_text: str | None, audio: Path | None, emit):
     tb = SentenceBuffer()
     reply_full = []
     for piece in brain.stream(HISTORY):
+        if cancel.is_set():
+            break
         reply_full.append(piece)
         for sentence in tb.feed(piece):
+            if cancel.is_set():
+                break
             jobs.put(sentence)
-    tail = tb.flush()
-    if tail:
-        jobs.put(tail)
+    if not cancel.is_set():
+        tail = tb.flush()
+        if tail:
+            jobs.put(tail)
     jobs.put(None)
     th.join()
 
     reply = "".join(reply_full).strip()
-    HISTORY.append({"role": "assistant", "content": reply})
-    HISTORY[:] = HISTORY[-8:]
+    if reply:
+        HISTORY.append({"role": "assistant", "content": reply})
+        HISTORY[:] = HISTORY[-8:]
+    if cancel.is_set():
+        log("turn interrupted (barge-in)")
+        emit({"event": "interrupted"})
+        return
     if failure and seen["n"] == 0:
         emit({"event": "error", "text": failure[0]})
         return
@@ -339,14 +368,20 @@ def health():
 
 
 def sse_response(user_text: str | None, audio: Path | None):
+    global ACTIVE_CANCEL
     q: queue.Queue = queue.Queue()
+    cancel = threading.Event()
+    with turn_lock:
+        if ACTIVE_CANCEL is not None:
+            ACTIVE_CANCEL.set()
+        ACTIVE_CANCEL = cancel
 
     def emit(ev):
         q.put(ev)
 
     def runner():
         try:
-            turn_events(user_text, audio, emit)
+            turn_events(user_text, audio, emit, cancel=cancel)
         except Exception as e:  # noqa: BLE001
             log("turn failed:", repr(e))
             emit({"event": "error", "text": f"{type(e).__name__}: {e}"})
@@ -368,6 +403,11 @@ def sse_response(user_text: str | None, audio: Path | None):
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/interrupt")
+async def interrupt():
+    return {"interrupted": cancel_active_turn()}
 
 
 @app.post("/turn")

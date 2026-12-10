@@ -67,6 +67,5 @@ Swap the face: drop a single frontal photo at `assets/face.jpg` (or set `AVATAR_
 
 ## Known gaps
 
-- No barge-in: it will not stop talking when you interrupt.
-- No VAD: turn-taking is push-to-talk only.
+- No VAD: turn-taking is push-to-talk only (barge-in is supported: pressing mic/Space or sending text interrupts playback and cancels in-flight generation).
 - One conversation, no persistence beyond the last 8 messages in RAM.
